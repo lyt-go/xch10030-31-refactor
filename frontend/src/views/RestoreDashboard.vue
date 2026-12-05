@@ -69,6 +69,27 @@
                 <span class="stage-line"></span>
                 <span :class="['stage-dot', chain.summary?.has_accept ? 'done' : 'empty']" title="修复验收"></span>
               </div>
+              <div v-if="(chain.evidence_rounds ?? []).length" class="handoff-rounds">
+                <span
+                  v-for="round in chain.evidence_rounds"
+                  :key="round.handoff_id"
+                  class="tag"
+                  :class="round.cross_batch ? 'cross-batch' : ''"
+                  :title="`交接#${round.handoff_id}｜批次：${(round.evidence_batches ?? []).join('、')}`"
+                >
+                  第{{ round.round }}轮交接{{ round.cross_batch ? '·跨批次' : '' }}
+                </span>
+              </div>
+              <div
+                v-for="pending in pendingBackfill(chain)"
+                :key="pending.plan_id"
+                class="backfill-warn"
+              >
+                补录未稳定：{{ pending.process_ids.length }} 道工序待组织下一轮交接
+                <template v-if="(pending.unstable_batches ?? []).length">
+                  （{{ pending.unstable_batches.join('、') }}）
+                </template>
+              </div>
             </div>
             <p v-if="(restoreChains?.chains ?? []).length === 0" class="empty-state">暂无主修复链路数据</p>
           </div>
@@ -181,7 +202,8 @@
 import { onMounted, ref } from 'vue'
 import { fetchJson } from '@/api/client'
 
-interface SimpleDict { [key: string]: unknown }
+// 仪表板直接消费后端跨模块 JSON，结构按接口返回演进，这里用宽松字典承载。
+type SimpleDict = { [key: string]: any }
 
 const health = ref<SimpleDict | null>(null)
 const healthState = ref<'loading' | 'ready' | 'error'>('loading')
@@ -204,6 +226,12 @@ const mgmtData = ref<SimpleDict | null>(null)
 const mgmtState = ref<'loading' | 'ready' | 'error'>('loading')
 
 const pipelineCards = ref<{ label: string; value: number }[]>([])
+
+// 只展示确有未组织交接工序的方案，避免给没有补录的链路增加噪音。
+function pendingBackfill(chain: SimpleDict): SimpleDict[] {
+  const groups = (chain['unstaged_backfill'] as SimpleDict[] | undefined) ?? []
+  return groups.filter((group) => ((group['process_ids'] as unknown[]) ?? []).length > 0)
+}
 
 Promise.all([
   fetchJson<SimpleDict>('/api/cross/health'),
@@ -315,6 +343,24 @@ onMounted(() => { /* already loaded via Promise.all */ })
 .stage-dot.done { background: #22c55e; }
 .stage-dot.empty { background: #e5e7eb; }
 .stage-line { flex: 1; height: 2px; background: #e5e7eb; min-width: 8px; }
+.handoff-rounds { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.handoff-rounds .tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: #dcfce7;
+  color: #16a34a;
+}
+.handoff-rounds .tag.cross-batch { background: #fef3c7; color: #d97706; }
+.backfill-warn {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
 .alert-list { margin-top: 12px; }
 .alert-item {
   padding: 10px 12px;

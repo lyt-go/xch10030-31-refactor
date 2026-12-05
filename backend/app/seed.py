@@ -480,3 +480,8 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
          "备注说明": "正在修订增加无损检测要求"},
     ],
 }
+
+# 存量实施记录统一归入「存量批次」读取批次；主任事后补录的步骤会进入新批次，
+# 使同一次查证能区分来自不同读取批次的计划与证据。
+for _seed_process in SEED_ROWS["restore_process"]:
+    _seed_process.setdefault("证据批次", "存量批次")

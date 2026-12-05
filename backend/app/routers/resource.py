@@ -118,6 +118,16 @@ def restore_pipeline() -> dict[str, Any]:
     return cross.restore_pipeline_status()
 
 
+@cross_router.get("/restore-handoff")
+def restore_handoff(
+    plan_id: int | None = Query(default=None),
+    accept_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """修复证据交接结果：按轮次固化的方案、工序与验收依据，供同一次查证核对。"""
+    items = cross.restore_link.list_handoffs(plan_id=plan_id, accept_id=accept_id)
+    return {"total": len(items), "items": items}
+
+
 @cross_router.get("/preventive")
 def preventive_chain(area: str | None = Query(default=None)) -> dict[str, Any]:
     """预防性保护链路：环境监控 → 虫霉防治 → 文物预警"""

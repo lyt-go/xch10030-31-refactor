@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.store import store
+from app.services import restore_link
 
 
 def _rows(module: str) -> list[dict[str, Any]]:
@@ -34,11 +35,20 @@ def _count_abnormal(module: str) -> int:
 
 
 def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
-    """查询某件文物的完整修复链路：登记 → 病害评估 → 材料分析 → 修复方案 → 修复实施 → 修复验收。"""
+    """查询某件文物的完整修复链路：登记 → 病害评估 → 材料分析 → 修复方案 → 修复实施 → 修复验收。
+
+    实施与验收共用 ``restore_link`` 的统一关联规则（不再各写一遍），并附带修复证据
+    交接轮次：一次查证读到的方案、派出的工序和采用的验收依据按轮次相互印证；
+    已组织验收的轮次是固化快照，事后补录不会改写其当时取证。
+    """
     artifacts = _rows("artifact_register")
     if artifact_id:
-        artifacts = [a for a in artifacts if str(a.get("id")) == artifact_id
-                     or str(a.get("藏品编号")) == artifact_id]
+        artifacts = [
+            a for a in artifacts
+            if str(a.get("id")) == artifact_id
+            or str(a.get("藏品编号")) == artifact_id
+            or artifact_id in str(a.get("藏品名称", ""))
+        ]
 
     result: dict[str, Any] = {"artifact_count": len(artifacts), "chains": []}
 
@@ -53,6 +63,8 @@ def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
             "restore_plan": [],
             "restore_process": [],
             "restore_accept": [],
+            "evidence_rounds": [],
+            "unstaged_backfill": [],
         }
 
         # 病害评估（通过 关联藏品 或 藏品编号 匹配）
@@ -74,40 +86,105 @@ def artifact_restore_chain(artifact_id: str | None = None) -> dict[str, Any]:
                 })
 
         # 修复方案
-        for row in _rows("restore_plan"):
-            ref = row.get("关联藏品", "")
-            if art_name in ref or art_id in ref:
-                chain["restore_plan"].append({
-                    "id": row["id"], "修复目标": row.get("修复目标"),
-                    "修复工艺": row.get("修复工艺"), "status": row.get("status"),
-                })
+        plans = [
+            row for row in _rows("restore_plan")
+            if art_name in str(row.get("关联藏品", "")) or art_id in str(row.get("关联藏品", ""))
+        ]
+        for row in plans:
+            chain["restore_plan"].append({
+                "id": row["id"], "修复目标": row.get("修复目标"),
+                "修复工艺": row.get("修复工艺"), "status": row.get("status"),
+            })
 
-        # 修复实施
-        for row in _rows("restore_process"):
-            ref = row.get("关联方案", "")
-            for plan in chain["restore_plan"]:
-                if str(row.get("id")) in ref or str(plan.get("id")) in ref:
-                    chain["restore_process"].append({
-                        "id": row["id"], "操作步骤": row.get("操作步骤"),
-                        "操作效果": row.get("操作效果"), "status": row.get("status"),
-                    })
-                    break
-            if not any(str(p.get("id")) in ref for p in chain["restore_plan"]) and (art_name in ref or art_id in ref):
+        # 修复实施 / 修复验收：两个阶段共用同一套方案关联规则，按轮次标注证据。
+        seen_process: set[int] = set()
+        seen_accept: set[int] = set()
+        for plan in plans:
+            handoffs = restore_link.plan_rounds(int(plan["id"]))
+            rounds_by_accept = {h["accept_id"]: h["round"] for h in handoffs}
+            handoff_id_by_accept = {h["accept_id"]: h["handoff_id"] for h in handoffs}
+            staged_ids = {pid for h in handoffs for pid in h.get("process_ids", [])}
+
+            for row in restore_link.records_for_plan("restore_process", plan):
+                if row["id"] in seen_process:
+                    continue
+                seen_process.add(row["id"])
                 chain["restore_process"].append({
                     "id": row["id"], "操作步骤": row.get("操作步骤"),
                     "操作效果": row.get("操作效果"), "status": row.get("status"),
+                    # 以下为新增的证据交接字段，原有字段与关联文本保持不变。
+                    "证据批次": restore_link.evidence_batch_of(row),
+                    "证据稳定": restore_link.is_stable_process(row),
+                    "已纳入轮次": sorted(
+                        h["round"] for h in handoffs if row["id"] in h.get("process_ids", [])
+                    ),
+                    "待组织交接": row["id"] not in staged_ids,
                 })
 
-        # 修复验收
+            for row in restore_link.records_for_plan("restore_accept", plan):
+                if row["id"] in seen_accept:
+                    continue
+                seen_accept.add(row["id"])
+                chain["restore_accept"].append({
+                    "id": row["id"], "验收项目": row.get("验收项目"),
+                    "验收结果": row.get("验收结果"), "status": row.get("status"),
+                    # 新增轮次字段；没有固化交接的存量验收标明沿用原链。
+                    "证据轮次": rounds_by_accept.get(row["id"], restore_link.LEGACY_ROUND),
+                    "修复证据交接": handoff_id_by_accept.get(row["id"]),
+                    "沿用原链": row["id"] not in handoff_id_by_accept,
+                })
+
+            chain["evidence_rounds"].extend(
+                {
+                    "round": h["round"],
+                    "handoff_id": h["handoff_id"],
+                    "plan_id": h["plan_id"],
+                    "accept_id": h["accept_id"],
+                    "process_ids": h.get("process_ids", []),
+                    "evidence_batches": h.get("evidence_batches", []),
+                    "cross_batch": h.get("cross_batch", False),
+                    "organized_at": h.get("organized_at"),
+                }
+                for h in handoffs
+            )
+            pending = restore_link.unstaged_processes(plan)
+            chain["unstaged_backfill"].append({
+                "plan_id": int(plan["id"]),
+                "process_ids": [row["id"] for row in pending],
+                "unstable_batches": sorted({
+                    restore_link.evidence_batch_of(row)
+                    for row in pending
+                    if not restore_link.is_stable_process(row)
+                }),
+            })
+
+        # 兜底：关联文本只命中文物、落不到具体方案的记录仍按原链挂出并标明沿用原链，
+        # 保证存量文本关联在任何情况下都不丢步骤、不丢验收。
+        for row in _rows("restore_process"):
+            if row["id"] in seen_process:
+                continue
+            ref = str(row.get("关联方案", ""))
+            if art_name in ref or art_id in ref:
+                seen_process.add(row["id"])
+                chain["restore_process"].append({
+                    "id": row["id"], "操作步骤": row.get("操作步骤"),
+                    "操作效果": row.get("操作效果"), "status": row.get("status"),
+                    "证据批次": restore_link.evidence_batch_of(row),
+                    "证据稳定": restore_link.is_stable_process(row),
+                    "已纳入轮次": [], "待组织交接": True, "方案未解析": True,
+                })
         for row in _rows("restore_accept"):
-            ref = row.get("关联方案", "")
-            for plan in chain["restore_plan"]:
-                if str(row.get("id")) in ref or str(plan.get("id")) in ref:
-                    chain["restore_accept"].append({
-                        "id": row["id"], "验收项目": row.get("验收项目"),
-                        "验收结果": row.get("验收结果"), "status": row.get("status"),
-                    })
-                    break
+            if row["id"] in seen_accept:
+                continue
+            ref = str(row.get("关联方案", ""))
+            if art_name in ref or art_id in ref:
+                seen_accept.add(row["id"])
+                chain["restore_accept"].append({
+                    "id": row["id"], "验收项目": row.get("验收项目"),
+                    "验收结果": row.get("验收结果"), "status": row.get("status"),
+                    "证据轮次": restore_link.LEGACY_ROUND,
+                    "修复证据交接": None, "沿用原链": True, "方案未解析": True,
+                })
 
         chain["summary"] = {
             "has_damage": len(chain["damage_assess"]) > 0,
